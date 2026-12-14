@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import {
   Activity,
@@ -40,24 +40,59 @@ export default function ArbitrageDashboard() {
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [health, setHealth] = useState<ExchangeHealth[]>([]);
   const [selectedDeal, setSelectedDeal] = useState<Opportunity | null>(null);
-  const [minProfitUsd, setMinProfitUsd] = useState<number>(0);
+  const [minProfitPct, setMinProfitPct] = useState<number>(0);
   const [fastNetworksOnly, setFastNetworksOnly] = useState<boolean>(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(false);
   const [isConnected, setIsConnected] = useState<boolean>(false);
 
-  // Subtle audio ping when a new high-value deal arrives
-  const playPing = () => {
-    if (!soundEnabled || typeof window === 'undefined') return;
-    try {
-      const ctx = new AudioContext();
-      const osc = ctx.createOscillator();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, ctx.currentTime);
-      osc.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.12);
-    } catch {
-      // Ignore browser autoplay restrictions until user clicks
+  // Keep latest soundEnabled state inside the Realtime callback without re-subscribing
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  // Track deals already alerted in this browser session so updates don't spam repeatedly
+  const alertedDealsRef = useRef<Set<string>>(new Set());
+
+  const notifyHighProfit = (deal: Opportunity) => {
+    if (Number(deal.net_profit_pct) < 3.0) return;
+    if (alertedDealsRef.current.has(deal.id)) return;
+    alertedDealsRef.current.add(deal.id);
+
+    // 1. Audio chime if enabled
+    if (soundEnabledRef.current && typeof window !== 'undefined') {
+      try {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(880, ctx.currentTime);
+        osc.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.15);
+      } catch {
+        // Ignore browser autoplay restrictions until user interacts
+      }
+    }
+
+    // 2. Native Desktop Browser Notification (if granted)
+    if (
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      new Notification(`🚨 ${deal.pair} (+${Number(deal.net_profit_pct).toFixed(2)}%)`, {
+        body: `Buy ${deal.buy_exchange.toUpperCase()} → Sell ${deal.sell_exchange.toUpperCase()} (+$${Number(deal.net_profit_usd).toFixed(2)})`,
+      });
+    }
+  };
+
+  const handleToggleAlerts = () => {
+    const nextState = !soundEnabled;
+    setSoundEnabled(nextState);
+    if (nextState && typeof window !== 'undefined' && 'Notification' in window) {
+      if (Notification.permission === 'default') {
+        Notification.requestPermission();
+      }
     }
   };
 
@@ -67,7 +102,7 @@ export default function ArbitrageDashboard() {
       const { data: ops } = await supabase
         .from('opportunities')
         .select('*')
-        .order('net_profit_usd', { ascending: false });
+        .order('net_profit_pct', { ascending: false });
       if (ops) setOpportunities(ops);
 
       const { data: exHealth } = await supabase
@@ -87,18 +122,24 @@ export default function ArbitrageDashboard() {
         { event: '*', schema: 'public', table: 'opportunities' },
         (payload) => {
           if (payload.eventType === 'DELETE') {
+            alertedDealsRef.current.delete(payload.old.id);
             setOpportunities((prev) => prev.filter((item) => item.id !== payload.old.id));
             setSelectedDeal((curr) => (curr?.id === payload.old.id ? null : curr));
           } else {
             const updated = payload.new as Opportunity;
-            if (payload.eventType === 'INSERT') playPing();
+            if (Number(updated.net_profit_pct) >= 3.0) {
+              notifyHighProfit(updated);
+            } else {
+              // Reset alert memory if profit drops below 3% so it can re-alert if it spikes again later
+              alertedDealsRef.current.delete(updated.id);
+            }
 
             setOpportunities((prev) => {
               const exists = prev.some((item) => item.id === updated.id);
               const next = exists
                 ? prev.map((item) => (item.id === updated.id ? updated : item))
                 : [updated, ...prev];
-              return next.sort((a, b) => b.net_profit_usd - a.net_profit_usd);
+              return next.sort((a, b) => Number(b.net_profit_pct) - Number(a.net_profit_pct));
             });
 
             setSelectedDeal((curr) => (curr?.id === updated.id ? updated : curr));
@@ -126,12 +167,12 @@ export default function ArbitrageDashboard() {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [soundEnabled]);
+  }, []);
 
   const fastNetworks = ['SOL', 'TRC20', 'BEP20', 'TON', 'POLYGON', 'DEFAULT'];
 
   const filteredDeals = opportunities.filter((op) => {
-    if (op.net_profit_usd < minProfitUsd) return false;
+    if (Number(op.net_profit_pct) < minProfitPct) return false;
     if (fastNetworksOnly && !fastNetworks.includes(op.network.toUpperCase())) return false;
     return true;
   });
@@ -142,11 +183,11 @@ export default function ArbitrageDashboard() {
       mexc: `https://www.mexc.com/exchange/${base}_${quote}`,
       gate: `https://www.gate.io/trade/${base}_${quote}`,
       kucoin: `https://www.kucoin.com/trade/${base}-${quote}`,
-      binance: `https://www.binance.com/en/trade/${base}_{quote}?type=spot`,
+      binance: `https://www.binance.com/en/trade/${base}_${quote}?type=spot`,
       bybit: `https://www.bybit.com/en/trade/spot/${base}/${quote}`,
       bitget: `https://www.bitget.com/spot/${base}${quote}`,
       htx: `https://www.htx.com/trade/${base.toLowerCase()}_${quote.toLowerCase()}`,
-      coinex: `https://www.coinex.com/en/exchange/${base.toLowerCase()}-{quote.toLowerCase()}`,
+      coinex: `https://www.coinex.com/en/exchange/${base.toLowerCase()}-${quote.toLowerCase()}`,
     };
     return map[exchange.toLowerCase()] || '#';
   };
@@ -193,14 +234,24 @@ export default function ArbitrageDashboard() {
             ))}
 
             <button
-              onClick={() => setSoundEnabled(!soundEnabled)}
-              className="ml-2 rounded-lg border border-[#232A38] bg-[#151A23] p-2 text-slate-300 transition hover:border-[#00B0FF] hover:text-white"
-              title={soundEnabled ? 'Mute Audio Alerts' : 'Enable Audio Alerts'}
+              onClick={handleToggleAlerts}
+              className="ml-2 flex items-center gap-1.5 rounded-lg border border-[#232A38] bg-[#151A23] px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-[#00B0FF] hover:text-white"
+              title={
+                soundEnabled
+                  ? 'Disable >3% Audio & Desktop Alerts'
+                  : 'Enable >3% Audio & Desktop Alerts'
+              }
             >
               {soundEnabled ? (
-                <Volume2 className="h-4 w-4 text-[#00E676]" />
+                <>
+                  <Volume2 className="h-4 w-4 text-[#00E676]" />
+                  <span className="text-[#00E676]">&gt;3% Alerts ON</span>
+                </>
               ) : (
-                <VolumeX className="h-4 w-4 text-slate-500" />
+                <>
+                  <VolumeX className="h-4 w-4 text-slate-500" />
+                  <span>&gt;3% Alerts OFF</span>
+                </>
               )}
             </button>
           </div>
@@ -217,15 +268,15 @@ export default function ArbitrageDashboard() {
             </span>
             {[
               { label: 'All Deals', val: 0 },
-              { label: '> $0.50', val: 0.5 },
-              { label: '> $2.00', val: 2.0 },
-              { label: '> $5.00', val: 5.0 },
+              { label: '> 1.0%', val: 1.0 },
+              { label: '> 2.0%', val: 2.0 },
+              { label: '> 3.0% (Alert)', val: 3.0 },
             ].map((pill) => (
               <button
                 key={pill.val}
-                onClick={() => setMinProfitUsd(pill.val)}
+                onClick={() => setMinProfitPct(pill.val)}
                 className={`rounded-lg px-3 py-1.5 font-mono text-xs transition ${
-                  minProfitUsd === pill.val
+                  minProfitPct === pill.val
                     ? 'bg-[#00B0FF] font-bold text-slate-950'
                     : 'bg-[#0B0E14] text-slate-300 hover:bg-slate-800'
                 }`}
@@ -262,54 +313,71 @@ export default function ArbitrageDashboard() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#232A38]">
-                {filteredDeals.map((op) => (
-                  <tr key={op.id} className="transition hover:bg-[#1B2230]">
-                    <td className="px-5 py-4 font-mono font-bold text-white">{op.pair}</td>
-                    <td className="px-5 py-4">
-                      <span className="font-semibold uppercase text-slate-200">
-                        {op.buy_exchange}
-                      </span>
-                      <div className="font-mono text-xs text-slate-400">
-                        @ ${Number(op.buy_price).toFixed(5)}
-                      </div>
-                    </td>
-                    <td className="px-5 py-4">
-                      <span className="font-semibold uppercase text-slate-200">
-                        {op.sell_exchange}
-                      </span>
-                      <div className="font-mono text-xs text-slate-400">
-                        @ ${Number(op.sell_price).toFixed(5)}
-                      </div>
-                    </td>
-                    <td className="px-5 py-4 font-mono text-xs">
-                      <span className="rounded-md bg-[#0B0E14] px-2.5 py-1 text-[#00B0FF]">
-                        {op.network}
-                      </span>
-                      <span className="ml-2 text-slate-400">
-                        (-${Number(op.withdrawal_fee_usd).toFixed(2)})
-                      </span>
-                    </td>
-                    <td className="px-5 py-4">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#00E676]">
-                        <ShieldCheck className="h-4 w-4" /> OPEN
-                      </span>
-                    </td>
-                    <td className="px-5 py-4">
-                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#00E676]/15 px-3 py-1 font-mono text-sm font-bold text-[#00E676]">
-                        +${Number(op.net_profit_usd).toFixed(2)} (
-                        +{Number(op.net_profit_pct).toFixed(2)}%)
-                      </span>
-                    </td>
-                    <td className="px-5 py-4 text-right">
-                      <button
-                        onClick={() => setSelectedDeal(op)}
-                        className="rounded-lg border border-[#00B0FF]/40 bg-[#00B0FF]/10 px-3.5 py-1.5 text-xs font-semibold text-[#00B0FF] transition hover:bg-[#00B0FF] hover:text-slate-950"
-                      >
-                        Inspect
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {filteredDeals.map((op) => {
+                  const isHighProfit = Number(op.net_profit_pct) >= 3.0;
+                  return (
+                    <tr
+                      key={op.id}
+                      className={`transition hover:bg-[#1B2230] ${
+                        isHighProfit ? 'bg-[#00E676]/[0.03]' : ''
+                      }`}
+                    >
+                      <td className="px-5 py-4 font-mono font-bold text-white">
+                        <div className="flex items-center gap-2">
+                          <span>{op.pair}</span>
+                          {isHighProfit && (
+                            <span className="rounded bg-[#00E676] px-1.5 py-0.5 text-[10px] font-extrabold text-slate-950">
+                              HOT
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-5 py-4">
+                        <span className="font-semibold uppercase text-slate-200">
+                          {op.buy_exchange}
+                        </span>
+                        <div className="font-mono text-xs text-slate-400">
+                          @ ${Number(op.buy_price).toFixed(5)}
+                        </div>
+                      </td>
+                      <td className="px-5 py-4">
+                        <span className="font-semibold uppercase text-slate-200">
+                          {op.sell_exchange}
+                        </span>
+                        <div className="font-mono text-xs text-slate-400">
+                          @ ${Number(op.sell_price).toFixed(5)}
+                        </div>
+                      </td>
+                      <td className="px-5 py-4 font-mono text-xs">
+                        <span className="rounded-md bg-[#0B0E14] px-2.5 py-1 text-[#00B0FF]">
+                          {op.network}
+                        </span>
+                        <span className="ml-2 text-slate-400">
+                          (-${Number(op.withdrawal_fee_usd).toFixed(2)})
+                        </span>
+                      </td>
+                      <td className="px-5 py-4">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#00E676]">
+                          <ShieldCheck className="h-4 w-4" /> OPEN
+                        </span>
+                      </td>
+                      <td className="px-5 py-4">
+                        <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#00E676]/15 px-3 py-1 font-mono text-sm font-bold text-[#00E676]">
+                          +${Number(op.net_profit_usd).toFixed(2)} (
+                          +{Number(op.net_profit_pct).toFixed(2)}%)
+                        </span>
+                      </td>
+                      <td className="px-5 py-4 text-right">
+                        <button
+                          onClick={() => setSelectedDeal(op)}
+                          className="rounded-lg border border-[#00B0FF]/40 bg-[#00B0FF]/10 px-3.5 py-1.5 text-xs font-semibold text-[#00B0FF] transition hover:bg-[#00B0FF] hover:text-slate-950"
+                        >
+                          Inspect
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
 
                 {filteredDeals.length === 0 && (
                   <tr>
